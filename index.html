@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en-NZ">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leslie – your digital assistant</title>
+<style>
+  :root { --bg:#0f1b1a; --panel:#17302d; --accent:#4fd1a5; --text:#e8f5f1; --muted:#8fb3aa; --me:#24544c; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui,sans-serif; background:var(--bg); color:var(--text); display:flex; flex-direction:column; height:100vh; }
+  header { display:flex; align-items:center; gap:12px; padding:12px 16px; background:var(--panel); }
+  .avatar { width:42px; height:42px; border-radius:50%; background:var(--accent); color:#06231c; display:grid; place-items:center; font-weight:700; font-size:20px; }
+  header h1 { font-size:18px; margin:0; }
+  header small { color:var(--muted); display:block; }
+  header .spacer { flex:1; }
+  button, select, input { font:inherit; }
+  button { background:var(--accent); color:#06231c; border:0; border-radius:8px; padding:8px 12px; cursor:pointer; font-weight:600; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--muted); }
+  #log { flex:1; overflow:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:min(680px,90%); padding:10px 14px; border-radius:14px; white-space:pre-wrap; word-wrap:break-word; }
+  .leslie { background:var(--panel); align-self:flex-start; }
+  .me { background:var(--me); align-self:flex-end; }
+  .msg a { color:var(--accent); }
+  form { display:flex; gap:8px; padding:12px 16px; background:var(--panel); }
+  form input { flex:1; padding:10px 12px; border-radius:8px; border:1px solid var(--muted); background:var(--bg); color:var(--text); }
+  #mic.on { background:#ff6b6b; }
+  dialog { background:var(--panel); color:var(--text); border:1px solid var(--muted); border-radius:12px; max-width:480px; width:92%; }
+  dialog label { display:block; margin:12px 0 4px; color:var(--muted); font-size:14px; }
+  dialog input, dialog select { width:100%; padding:8px; border-radius:6px; border:1px solid var(--muted); background:var(--bg); color:var(--text); }
+  dialog .row { display:flex; gap:8px; margin-top:16px; justify-content:flex-end; }
+  dialog p { font-size:13px; color:var(--muted); }
+  .chips { display:flex; gap:6px; flex-wrap:wrap; padding:0 16px 8px; }
+  .chips button { background:transparent; color:var(--accent); border:1px solid var(--accent); font-weight:400; padding:4px 10px; border-radius:999px; font-size:14px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="avatar">L</div>
+  <div><h1>Leslie</h1><small id="status">Digital assistant · Aotearoa New Zealand</small></div>
+  <div class="spacer"></div>
+  <button class="ghost" id="mute" title="Toggle Leslie's voice">🔊 Voice on</button>
+  <button class="ghost" id="settings">⚙ Settings</button>
+</header>
+
+<div id="log" aria-live="polite"></div>
+<div class="chips" id="chips"></div>
+
+<form id="form">
+  <button type="button" id="mic" title="Talk to Leslie">🎤</button>
+  <input id="input" autocomplete="off" placeholder="Ask Leslie… e.g. “my repos” or “open issues”" autofocus>
+  <button type="submit">Send</button>
+</form>
+
+<dialog id="dlg">
+  <h3 style="margin-top:0">Settings</h3>
+  <label for="voiceSel">Leslie's voice</label>
+  <select id="voiceSel"></select>
+  <p id="voiceNote"></p>
+  <label for="token">GitHub personal access token</label>
+  <input id="token" type="password" placeholder="github_pat_… or ghp_…" autocomplete="off">
+  <p>Create one at github.com → Settings → Developer settings → Personal access tokens. A fine-grained, read-only token is plenty. It's stored only in this browser (localStorage) and only ever sent to api.github.com.</p>
+  <label for="defRepo">Default repository</label>
+  <input id="defRepo" placeholder="owner/repo">
+  <div class="row">
+    <button class="ghost" id="disconnect" type="button">Disconnect GitHub</button>
+    <button id="save" type="button">Save</button>
+  </div>
+</dialog>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const log = $('log'), input = $('input');
+  const store = {
+    get: (k, d='') => localStorage.getItem('leslie.' + k) ?? d,
+    set: (k, v) => localStorage.setItem('leslie.' + k, v),
+    del: k => localStorage.removeItem('leslie.' + k)
+  };
+  let voiceOn = store.get('voiceOn', '1') === '1';
+  let voices = [];
+
+  /* ---------- Voice (text-to-speech, New Zealand English) ---------- */
+  const FEMALE_HINTS = /molly|female|woman|karen|catherine|natasha|zira|samantha|tessa|serena|libby|sonia|susan|hazel|fiona|moira|allison|ava|aria|jenny/i;
+  const MALE_HINTS = /mitchell|male\b|james|richard|david|mark|daniel|rishi|lee\b|gordon|ryan|guy\b/i;
+
+  function rankVoice(v) {
+    let s = 0;
+    const lang = v.lang.replace('_', '-').toLowerCase();
+    if (lang === 'en-nz') s += 100;
+    else if (lang === 'en-au') s += 50;      // closest accent if no NZ voice installed
+    else if (lang.startsWith('en-gb')) s += 20;
+    else if (lang.startsWith('en')) s += 5;
+    if (/new zealand/i.test(v.name)) s += 20;
+    if (/natural|online|neural/i.test(v.name)) s += 10;
+    if (FEMALE_HINTS.test(v.name)) s += 15;
+    if (MALE_HINTS.test(v.name)) s -= 40;
+    return s;
+  }
+  function loadVoices() {
+    voices = (window.speechSynthesis?.getVoices() || []).filter(v => v.lang.toLowerCase().startsWith('en'));
+    voices.sort((a, b) => rankVoice(b) - rankVoice(a));
+    const sel = $('voiceSel');
+    sel.innerHTML = '';
+    voices.forEach(v => sel.add(new Option(`${v.name} (${v.lang})`, v.name)));
+    const saved = store.get('voice');
+    if (saved && voices.some(v => v.name === saved)) sel.value = saved;
+    updateVoiceNote();
+  }
+  function currentVoice() {
+    return voices.find(v => v.name === $('voiceSel').value) || voices[0];
+  }
+  function updateVoiceNote() {
+    const v = currentVoice();
+    const note = $('voiceNote');
+    if (!v) { note.textContent = 'No speech voices found on this device — Leslie will type only.'; return; }
+    const nz = v.lang.replace('_','-').toLowerCase() === 'en-nz';
+    note.textContent = nz
+      ? 'Using a New Zealand English voice. Sweet as!'
+      : 'No New Zealand voice is installed on this device, so Leslie is using the closest available. For a true Kiwi accent try Microsoft Edge on Windows, which includes “Molly” (en-NZ), or install an en-NZ voice in your system settings.';
+  }
+  function speak(text) {
+    if (!voiceOn || !window.speechSynthesis) return;
+    const v = currentVoice();
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text.replace(/https?:\/\/\S+/g, 'link').replace(/[#*_`]/g, ''));
+    if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-NZ';
+    u.pitch = 1.1; u.rate = 1.0;
+    speechSynthesis.speak(u);
+  }
+  if (window.speechSynthesis) {
+    speechSynthesis.onvoiceschanged = loadVoices;
+    loadVoices();
+  }
+
+  /* ---------- Chat UI ---------- */
+  function esc(s) { return s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+  function add(who, text, { speakIt = who === 'leslie' } = {}) {
+    const d = document.createElement('div');
+    d.className = 'msg ' + who;
+    d.innerHTML = esc(text).replace(/(https:\/\/github\.com\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+    log.appendChild(d);
+    log.scrollTop = log.scrollHeight;
+    if (speakIt) speak(text);
+  }
+
+  /* ---------- GitHub ---------- */
+  const token = () => store.get('token');
+  async function gh(path) {
+    const headers = { 'Accept': 'application/vnd.github+json' };
+    if (token()) headers.Authorization = 'Bearer ' + token();
+    const r = await fetch('https://api.github.com' + path, { headers });
+    if (r.status === 401) throw new Error('GitHub says that token isn\'t valid. Check it in Settings.');
+    if (r.status === 404) throw new Error('GitHub can\'t find that — or the token can\'t see it.');
+    if (r.status === 403) throw new Error('GitHub refused that one (rate limit or missing permission).');
+    if (!r.ok) throw new Error('GitHub returned ' + r.status + '.');
+    return r.json();
+  }
+  const needToken = () => 'You haven\'t connected GitHub yet. Tap ⚙ Settings and paste a personal access token, and I\'ll get cracking.';
+  const ago = iso => {
+    const m = Math.round((Date.now() - new Date(iso)) / 60000);
+    if (m < 60) return m + 'm ago';
+    if (m < 1440) return Math.round(m / 60) + 'h ago';
+    return Math.round(m / 1440) + 'd ago';
+  };
+  function repoFrom(text) {
+    const m = text.match(/\b([\w.-]+\/[\w.-]+)\b/);
+    return m ? m[1] : store.get('repo');
+  }
+
+  const actions = {
+    async whoami() {
+      if (!token()) return needToken();
+      const u = await gh('/user');
+      return `You're ${u.name || u.login} (@${u.login}) — ${u.public_repos} public repos, ${u.followers} followers. ${u.html_url}`;
+    },
+    async repos() {
+      if (!token()) return needToken();
+      const rs = await gh('/user/repos?sort=updated&per_page=10');
+      if (!rs.length) return 'No repos yet. Time to start something!';
+      return 'Your latest repos:\n' + rs.map(r => `• ${r.full_name}${r.private ? ' 🔒' : ''} — updated ${ago(r.pushed_at || r.updated_at)}`).join('\n');
+    },
+    async issues(t) {
+      const repo = repoFrom(t);
+      if (!repo) return 'Which repo? Say “issues in owner/repo”, or set a default in Settings.';
+      const list = (await gh(`/repos/${repo}/issues?state=open&per_page=15`)).filter(i => !i.pull_request);
+      if (!list.length) return `No open issues in ${repo}. Sweet as!`;
+      return `Open issues in ${repo}:\n` + list.map(i => `• #${i.number} ${i.title} — ${i.html_url}`).join('\n');
+    },
+    async prs(t) {
+      const repo = repoFrom(t);
+      if (!repo) return 'Which repo? Say “pull requests in owner/repo”, or set a default in Settings.';
+      const list = await gh(`/repos/${repo}/pulls?state=open&per_page=15`);
+      if (!list.length) return `No open pull requests in ${repo}.`;
+      return `Open pull requests in ${repo}:\n` + list.map(p => `• #${p.number} ${p.title} (${p.user.login}) — ${p.html_url}`).join('\n');
+    },
+    async commits(t) {
+      const repo = repoFrom(t);
+      if (!repo) return 'Which repo? Say “commits in owner/repo”, or set a default in Settings.';
+      const list = await gh(`/repos/${repo}/commits?per_page=8`);
+      return `Latest commits in ${repo}:\n` + list.map(c => `• ${c.sha.slice(0,7)} ${c.commit.message.split('\n')[0]} — ${c.commit.author.name}, ${ago(c.commit.author.date)}`).join('\n');
+    },
+    async notifications() {
+      if (!token()) return needToken();
+      const list = await gh('/notifications?per_page=10');
+      if (!list.length) return 'You\'re all caught up — nothing new on GitHub.';
+      return 'Your GitHub notifications:\n' + list.map(n => `• [${n.repository.full_name}] ${n.subject.title}`).join('\n');
+    }
+  };
+
+  const help = 'Kia ora! Here\'s what I can do:\n• “who am I” – check your GitHub connection\n• “my repos” – your latest repositories\n• “issues” / “pull requests” / “commits” – for your default repo, or add “in owner/repo”\n• “notifications” – what\'s new on GitHub\n• “time” or “date”\nYou can type, or tap 🎤 and talk to me.';
+
+  async function respond(text) {
+    const t = text.toLowerCase();
+    try {
+      if (/\b(hi|hello|hey|kia ora|g'?day)\b/.test(t) && t.length < 25) return 'Kia ora! Leslie here. How can I help?';
+      if (/\b(help|what can you do)\b/.test(t)) return help;
+      if (/who am i|connected|my account|my profile/.test(t)) return actions.whoami();
+      if (/\b(repos|repositories)\b/.test(t)) return actions.repos();
+      if (/\bissues?\b/.test(t)) return actions.issues(text);
+      if (/\b(prs?|pull requests?)\b/.test(t)) return actions.prs(text);
+      if (/\bcommits?\b/.test(t)) return actions.commits(text);
+      if (/notification/.test(t)) return actions.notifications();
+      if (/\btime\b/.test(t)) return 'It\'s ' + new Date().toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' }) + '.';
+      if (/\b(date|day|today)\b/.test(t)) return 'Today is ' + new Date().toLocaleDateString('en-NZ', { dateStyle: 'full' }) + '.';
+      if (/thank/.test(t)) return 'No worries, happy to help!';
+      return 'Sorry, I\'m not sure about that one yet. Say “help” and I\'ll tell you what I can do.';
+    } catch (e) { return e.message; }
+  }
+
+  async function handle(text) {
+    text = text.trim();
+    if (!text) return;
+    add('me', text);
+    const reply = await respond(text);
+    add('leslie', reply);
+  }
+
+  /* ---------- Events ---------- */
+  $('form').addEventListener('submit', e => { e.preventDefault(); const v = input.value; input.value = ''; handle(v); });
+
+  ['who am I', 'my repos', 'open issues', 'pull requests', 'notifications', 'help'].forEach(label => {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = label;
+    b.onclick = () => handle(label);
+    $('chips').appendChild(b);
+  });
+
+  $('mute').onclick = () => {
+    voiceOn = !voiceOn; store.set('voiceOn', voiceOn ? '1' : '0');
+    $('mute').textContent = voiceOn ? '🔊 Voice on' : '🔇 Voice off';
+    if (!voiceOn) speechSynthesis?.cancel();
+  };
+  $('mute').textContent = voiceOn ? '🔊 Voice on' : '🔇 Voice off';
+
+  $('settings').onclick = () => {
+    $('token').value = token(); $('defRepo').value = store.get('repo');
+    updateVoiceNote(); $('dlg').showModal();
+  };
+  $('voiceSel').onchange = () => { store.set('voice', $('voiceSel').value); updateVoiceNote(); speak('Kia ora, this is my voice. How does it sound?'); };
+  $('save').onclick = async () => {
+    store.set('token', $('token').value.trim());
+    store.set('repo', $('defRepo').value.trim());
+    $('dlg').close();
+    if (token()) {
+      try { const u = await gh('/user'); add('leslie', `Connected to GitHub as @${u.login}. Sweet as!`); }
+      catch (e) { add('leslie', e.message); }
+    } else add('leslie', 'Settings saved.');
+  };
+  $('disconnect').onclick = () => { store.del('token'); $('token').value = ''; $('dlg').close(); add('leslie', 'GitHub disconnected. Your token has been removed from this browser.'); };
+
+  /* ---------- Speech recognition ---------- */
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { $('mic').style.display = 'none'; }
+  else {
+    const rec = new SR(); rec.lang = 'en-NZ'; rec.interimResults = false;
+    rec.onresult = e => handle(e.results[0][0].transcript);
+    rec.onend = () => $('mic').classList.remove('on');
+    rec.onerror = () => $('mic').classList.remove('on');
+    $('mic').onclick = () => { speechSynthesis?.cancel(); $('mic').classList.add('on'); try { rec.start(); } catch {} };
+  }
+
+  /* ---------- Greeting ---------- */
+  add('leslie', 'Kia ora! I\'m Leslie, your digital assistant. ' + (token() ? 'GitHub is connected — ask me about your repos, issues or pull requests.' : 'To connect your GitHub, tap ⚙ Settings and add a personal access token. Say “help” to see what I can do.'), { speakIt: false });
+  document.body.addEventListener('click', () => {}, { once: true });
+})();
+</script>
+</body>
+</html>
